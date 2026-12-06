@@ -659,6 +659,71 @@ async function main() {
     r = await req('/api/followups', { headers: HADMIN });
     const fupAdmin = (r.json?.followups || []).find((c) => c.id === montosId);
     check('Seguimientos con admin -> total $5,000 visible', fupAdmin && fupAdmin.total_purchased === 5000, JSON.stringify(fupAdmin));
+    // 19. Clientas en riesgo (GET /api/at-risk): nivel efectivo Top o
+    // Constante con última compra hace 90 días o más. Orden: en admin por
+    // total descendente; en sucursal por días sin comprar descendente y
+    // sin montos. Los clientes de las secciones anteriores no son de
+    // riesgo (última compra reciente o nivel distinto de Top/Constante).
+    console.log('Clientas en riesgo');
+    r = await req('/api/at-risk');
+    check('GET /api/at-risk sin sucursal ni PIN -> 400', r.status === 400, JSON.stringify(r.json));
+    r = await req('/api/at-risk', { headers: { 'x-admin-pin': '9999' } });
+    check('GET /api/at-risk con PIN incorrecto -> 401', r.status === 401, JSON.stringify(r.json));
+    const riskTop58Id = await mkLevelClient('Riesgo Top 58');
+    await addPur(riskTop58Id, 100, 100000);
+    const riskConst58Id = await mkLevelClient('Riesgo Constante 58');
+    for (const d of [150, 180, 200, 250, 300, 330]) await addPur(riskConst58Id, d, 1000);
+    const riskTopZId = await mkLevelClient('Riesgo Top Zapotlanejo');
+    // Se crea en Medrano 58 y se mueve a Zapotlanejo (el POST con
+    // x-branch Zapotlanejo también valdría; el PUT prueba el cambio).
+    // La compra se registra con alcance Zapotlanejo: tras el cambio de
+    // sucursal, Medrano 58 ya no puede escribir en ese cliente.
+    await req(`/api/clients/${riskTopZId}`, { method: 'PUT', headers: H58, body: { branch: 'Zapotlanejo' } });
+    await req(`/api/clients/${riskTopZId}/purchases`, { method: 'POST', headers: HZ, body: { date: daysAgo(120), description: 'Compra de prueba', amount: 120000 } });
+    const safeTop58Id = await mkLevelClient('Seguro Top 58');
+    await addPur(safeTop58Id, 10, 100000);
+    const oldOcas58Id = await mkLevelClient('Viejo Ocasional 58');
+    await addPur(oldOcas58Id, 200, 2000);
+    // Seguimiento vencido en la Constante en riesgo.
+    await req(`/api/clients/${riskConst58Id}`, { method: 'PUT', headers: H58, body: { next_followup_date: daysAgo(5) } });
+    r = await req('/api/at-risk', { headers: HADMIN });
+    let risk = r.json?.at_risk || [];
+    let riskIds = risk.map((x) => x.id);
+    check('GET /api/at-risk (admin) -> total 3: las Top/Constante con última compra 90+ días',
+      r.status === 200 && r.json?.total === 3 && riskIds.includes(riskTop58Id) && riskIds.includes(riskConst58Id) && riskIds.includes(riskTopZId),
+      JSON.stringify(risk.map((x) => x.name)));
+    check('GET /api/at-risk (admin) -> no incluye Top reciente ni Ocasional viejo',
+      !riskIds.includes(safeTop58Id) && !riskIds.includes(oldOcas58Id), JSON.stringify(riskIds));
+    check('GET /api/at-risk (admin) -> orden por total descendente (120k, 100k, 6k)',
+      risk.length === 3 && risk[0].id === riskTopZId && risk[1].id === riskTop58Id && risk[2].id === riskConst58Id,
+      JSON.stringify(risk.map((x) => [x.name, x.total_purchased])));
+    const rt58 = risk.find((x) => x.id === riskTop58Id);
+    check('GET /api/at-risk -> days_since_purchase 100 y followup_status presente',
+      rt58?.days_since_purchase === 100 && typeof rt58?.followup_status === 'string' && rt58?.level === 'top' && rt58?.total_purchased === 100000,
+      JSON.stringify(rt58));
+    const rc58 = risk.find((x) => x.id === riskConst58Id);
+    check('GET /api/at-risk -> Constante con seguimiento vencido y 150 días sin comprar',
+      rc58?.followup_status === 'vencido' && rc58?.days_since_purchase === 150 && rc58?.level === 'constante',
+      JSON.stringify(rc58));
+    check('GET /api/at-risk (admin) -> overdue_followups = 1', r.json?.overdue_followups === 1, JSON.stringify(r.json));
+    r = await req('/api/at-risk?branch=Zapotlanejo', { headers: HADMIN });
+    check('GET /api/at-risk?branch=Zapotlanejo (admin) -> solo la de Zapotlanejo',
+      r.status === 200 && r.json?.total === 1 && (r.json?.at_risk || [])[0]?.id === riskTopZId, JSON.stringify(r.json));
+    r = await req('/api/at-risk', { headers: H58 });
+    risk = r.json?.at_risk || [];
+    riskIds = risk.map((x) => x.id);
+    check('GET /api/at-risk (Medrano 58) -> solo las 2 de su sucursal, sin la de Zapotlanejo',
+      r.status === 200 && r.json?.total === 2 && riskIds.includes(riskTop58Id) && riskIds.includes(riskConst58Id) && !riskIds.includes(riskTopZId),
+      JSON.stringify(risk.map((x) => x.name)));
+    check('GET /api/at-risk (Medrano 58) -> orden por días sin comprar descendente (150, 100)',
+      risk.length === 2 && risk[0].id === riskConst58Id && risk[1].id === riskTop58Id,
+      JSON.stringify(risk.map((x) => [x.name, x.days_since_purchase])));
+    check('GET /api/at-risk (sucursal) -> montos en null (total y última compra), nivel y días visibles',
+      risk.every((x) => x.total_purchased === null && x.last_purchase_amount === null && typeof x.level === 'string' && typeof x.days_since_purchase === 'number'),
+      JSON.stringify(risk));
+    r = await req('/api/at-risk', { headers: HZ });
+    check('GET /api/at-risk (Zapotlanejo) -> solo la suya',
+      r.status === 200 && r.json?.total === 1 && (r.json?.at_risk || [])[0]?.id === riskTopZId, JSON.stringify(r.json));
   } finally {
     server.close();
     await pool.end().catch(() => {});

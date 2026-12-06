@@ -692,6 +692,70 @@ function createApp(pool) {
     } catch (err) { next(err); }
   });
 
+  // GET /api/at-risk — clientas en riesgo: nivel efectivo Top o Constante
+  // con última compra hace 90 días o más. Cada una lleva
+  // days_since_purchase y followup_status (vencido/hoy/próximo/sin fecha).
+  // Orden: en administración por total comprado descendente; en sucursal
+  // por días sin comprar descendente (los montos no se devuelven en
+  // sucursal, igual que en el resto de la API). El filtro de fecha se hace
+  // en JS (igual que /api/followups) para que el comportamiento sea
+  // idéntico en las pruebas (pg-mem) y en Postgres real.
+  const AT_RISK_MIN_DAYS = 90;
+  app.get('/api/at-risk', async (req, res, next) => {
+    try {
+      const scope = await resolveScope(req, res);
+      if (scope === undefined) return; // 401 ya respondido
+      if (!scope) {
+        return res.status(400).json({ ok: false, error: 'Falta la sucursal. Elige tu sucursal para ver sus clientes.' });
+      }
+      const today = mexicoToday();
+      const todayMs = new Date(`${today}T12:00:00Z`).getTime();
+      const vals = [];
+      let where = 'WHERE last_purchase_date IS NOT NULL';
+      let branchFilter = null;
+      if (scope.admin) {
+        if (req.query.branch) {
+          if (!BRANCHES.includes(req.query.branch)) {
+            return res.status(400).json({ ok: false, error: 'Sucursal no válida.' });
+          }
+          branchFilter = req.query.branch;
+        }
+      } else {
+        branchFilter = scope.branch;
+      }
+      if (branchFilter) {
+        vals.push(branchFilter);
+        where += ` AND branch = $${vals.length}`;
+      }
+      const windowStart = addDaysISO(today, -365);
+      vals.push(windowStart);
+      const r = await pool.query(
+        `SELECT ${CLIENT_LEVEL_COLUMNS} FROM crm_clients c
+         ${levelAggJoin(`$${vals.length}`)}
+         ${where}
+         ORDER BY c.name ASC`,
+        vals
+      );
+      const atRisk = r.rows
+        .map((row) => {
+          const c = normClient(row, !scope.admin);
+          const lastMs = new Date(`${c.last_purchase_date}T12:00:00Z`).getTime();
+          const days = Math.floor((todayMs - lastMs) / 86400000);
+          const fup = c.next_followup_date;
+          const followup_status = !fup ? 'sin fecha' : (fup < today ? 'vencido' : (fup === today ? 'hoy' : 'próximo'));
+          return { ...c, days_since_purchase: days, followup_status };
+        })
+        .filter((c) => (c.level === 'top' || c.level === 'constante') && c.days_since_purchase >= AT_RISK_MIN_DAYS);
+      if (scope.admin) {
+        atRisk.sort((a, b) => (b.total_purchased || 0) - (a.total_purchased || 0) || b.days_since_purchase - a.days_since_purchase);
+      } else {
+        atRisk.sort((a, b) => b.days_since_purchase - a.days_since_purchase);
+      }
+      const overdueFollowups = atRisk.filter((c) => c.followup_status === 'vencido').length;
+      return res.json({ ok: true, date: today, total: atRisk.length, overdue_followups: overdueFollowups, at_risk: atRisk });
+    } catch (err) { next(err); }
+  });
+
   // ---- Manejo de errores ----
   // eslint-disable-next-line no-unused-vars
   app.use((err, req, res, next) => {

@@ -64,7 +64,7 @@ function carrierLabel(c) {
   return c && c.carrier_display ? c.carrier_display : c.carrier;
 }
 
-function ClientCard({ client, onOpen }) {
+function ClientCard({ client, onOpen, riskDays }) {
   const fup = client.next_followup_date;
   const overdue = fup && fup < todayMX();
   const today = fup === todayMX();
@@ -95,6 +95,13 @@ function ClientCard({ client, onOpen }) {
             ? [fmtDate(client.last_purchase_date), client.last_purchase_description, client.last_purchase_amount != null ? fmtMoney(client.last_purchase_amount) : null].filter(Boolean).join(' · ')
             : 'sin compras registradas'}
         </div>
+        {riskDays != null && (
+          <div>
+            <b>Sin comprar:</b>{' '}
+            <span className="danger">{riskDays} días</span>
+            {' — clienta Top o Constante sin comprar en 90 días o más'}
+          </div>
+        )}
         <div>
           <b>Último mensaje:</b>{' '}
           {client.last_message_date
@@ -165,6 +172,12 @@ export default function App() {
   const [clients, setClients] = useState([]);
   const [followups, setFollowups] = useState([]);
   const [followupDate, setFollowupDate] = useState('');
+  // Clientas en riesgo (Top o Constante sin comprar en 90 días o más):
+  // se cargan al abrir la app y alimentan la alerta y el filtro.
+  const [atRisk, setAtRisk] = useState([]);
+  const [atRiskLoaded, setAtRiskLoaded] = useState(false);
+  const [atRiskOverdue, setAtRiskOverdue] = useState(0);
+  const [riskOnly, setRiskOnly] = useState(false);
   const [search, setSearch] = useState('');
   const [carrier, setCarrier] = useState('');
   const [status, setStatus] = useState('');
@@ -230,8 +243,23 @@ export default function App() {
     }
   }, [adminMode, adminBranch, myBranch]);
 
+  const loadAtRisk = useCallback(async () => {
+    if (!myBranch && !adminMode) return;
+    try {
+      const q = new URLSearchParams();
+      if (adminMode && adminBranch) q.set('branch', adminBranch);
+      const data = await api(`/api/at-risk?${q.toString()}`);
+      setAtRisk(data.at_risk || []);
+      setAtRiskOverdue(data.overdue_followups || 0);
+      setAtRiskLoaded(true);
+    } catch (e) {
+      setMsg({ type: 'err', text: e.message });
+    }
+  }, [adminMode, adminBranch, myBranch]);
+
   useEffect(() => { loadClients(); }, [loadClients]);
   useEffect(() => { if (tab === 'seguimientos') loadFollowups(); }, [tab, loadFollowups]);
+  useEffect(() => { loadAtRisk(); }, [loadAtRisk]);
 
   const chooseBranch = (b) => {
     try { localStorage.setItem('crm_branch', b); } catch { /* sin almacenamiento */ }
@@ -341,6 +369,7 @@ export default function App() {
     setSelectedId(null);
     setDetail(null);
     loadClients();
+    loadAtRisk();
     if (tab === 'seguimientos') loadFollowups();
   };
 
@@ -421,6 +450,10 @@ export default function App() {
   // ocultos): si el dispositivo tenía guardado ese orden, cae a Nivel.
   const activeSort = (!adminMode && sortBy === 'total') ? DEFAULT_SORT : sortBy;
   const sortedClients = sortClients(clients, activeSort);
+  // Días sin comprar por clienta en riesgo, para mostrarlos en su tarjeta
+  // y para el filtro "En riesgo" de la lista de Clientes.
+  const riskById = new Map(atRisk.map((c) => [c.id, c.days_since_purchase]));
+  const visibleClients = riskOnly ? sortedClients.filter((c) => riskById.has(c.id)) : sortedClients;
   const groups = [
     { key: 'vencido', title: `Vencidos (${overdueCount})`, items: followups.filter((c) => c.followup_status === 'vencido') },
     { key: 'hoy', title: `Hoy (${todayCount})`, items: followups.filter((c) => c.followup_status === 'hoy') },
@@ -498,6 +531,21 @@ export default function App() {
 
       {!selectedId && (
         <>
+          {/* Alerta de clientas en riesgo: Top y Constantes sin comprar en
+              90 días o más. Al tocarla abre la lista de Clientes con el
+              filtro "En riesgo". En vista de sucursal nunca muestra montos,
+              solo conteos y días. */}
+          {atRiskLoaded && (
+            <button
+              className={`alert-banner ${atRisk.length === 0 ? 'ok' : ''}`}
+              onClick={() => { setTab('clientes'); setRiskOnly(true); }}
+            >
+              {atRisk.length === 0
+                ? '✅ Sin clientas en riesgo: todas las Top y Constantes compraron en los últimos 90 días.'
+                : `⚠️ ${atRisk.length} clienta${atRisk.length === 1 ? '' : 's'} en riesgo (Top y Constantes sin comprar en 90 días o más)${atRiskOverdue > 0 ? ` · ${atRiskOverdue} con seguimiento vencido` : ''} — toca para ver la lista`}
+            </button>
+          )}
+
           <div className="tabs">
             <button className={tab === 'clientes' ? 'active' : ''} onClick={() => setTab('clientes')}>Clientes</button>
             <button className={tab === 'seguimientos' ? 'active' : ''} onClick={() => setTab('seguimientos')}>
@@ -543,6 +591,9 @@ export default function App() {
 
               <div className="btnrow">
                 <button onClick={() => setShowNew(!showNew)}>{showNew ? 'Cerrar formulario' : '+ Nuevo cliente'}</button>
+                <button className="secondary" onClick={() => setRiskOnly(!riskOnly)}>
+                  {riskOnly ? '✕ Quitar filtro: en riesgo' : `⚠️ Solo en riesgo (${atRisk.length})`}
+                </button>
               </div>
 
               {showNew && (
@@ -597,15 +648,17 @@ export default function App() {
               )}
 
               {loading && <p className="muted">Cargando…</p>}
-              {!loading && clients.length === 0 && (
+              {!loading && visibleClients.length === 0 && (
                 <p className="muted">
-                  {adminMode
-                    ? 'No hay clientes todavía. Agrega el primero con el botón de arriba.'
-                    : `No hay clientes de ${myBranch} todavía. Agrega el primero con el botón de arriba.`}
+                  {riskOnly
+                    ? 'No hay clientas en riesgo con los filtros actuales.'
+                    : adminMode
+                      ? 'No hay clientes todavía. Agrega el primero con el botón de arriba.'
+                      : `No hay clientes de ${myBranch} todavía. Agrega el primero con el botón de arriba.`}
                 </p>
               )}
-              {sortedClients.map((c) => (
-                <ClientCard key={c.id} client={c} onOpen={() => openClient(c.id)} />
+              {visibleClients.map((c) => (
+                <ClientCard key={c.id} client={c} riskDays={riskById.get(c.id)} onOpen={() => openClient(c.id)} />
               ))}
             </>
           )}
