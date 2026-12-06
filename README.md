@@ -140,6 +140,10 @@ de mensajes/compras de un cliente fuera del alcance responden 404.
 - `POST /api/clients` · `GET /api/clients/:id` (con mensajes y compras) · `PUT /api/clients/:id` · `DELETE /api/clients/:id`
 - `POST /api/clients/:id/messages` · `POST /api/clients/:id/purchases`
 - `GET /api/followups` → seguimientos vencidos, de hoy y próximos 7 días
+- `GET /api/at-risk` → clientas en riesgo: nivel Top o Constante con última
+  compra hace 90 días o más, con `days_since_purchase` y `followup_status`;
+  en administración ordena por total comprado descendente y en sucursal por
+  días sin comprar descendente (sin montos en sucursal)
 
 Migración: al arrancar, el servidor aplica `db/schema.sql` y agrega las
 columnas `carrier_other` y `city` a `crm_clients` si faltan (`ALTER TABLE
